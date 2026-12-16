@@ -1,3 +1,3 @@
-gpui_platform_web: Release foreground dispatcher waits when a document leaves
-the page, and resume queued wake delivery when a cached page is restored,
-preventing retired documents from retaining Wasm code across reloads.
+gpui_platform_web: Stop waiting for foreground work when navigating away or
+dropping the threaded dispatcher. Deliver queued work when the browser
+restores a cached page.

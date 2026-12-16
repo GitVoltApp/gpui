@@ -1,9 +1,14 @@
+use crate::events::EventListenerHandle;
+use futures::task::AtomicWaker;
 use gpui::{
     PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender, RunnableVariant,
 };
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::future::poll_fn;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 use wasm_bindgen::prelude::*;
 use web_time::Instant;
@@ -48,13 +53,18 @@ enum MainThreadItem {
     RealtimeFunction(Box<dyn FnOnce() + Send>),
 }
 
+thread_local! {
+    // Dispatchers can be dropped on workers, but DOM handles belong to the window thread.
+    static LIFECYCLE_LISTENERS: RefCell<HashMap<*const MainThreadMailbox, [EventListenerHandle; 2]>> =
+        RefCell::new(HashMap::new());
+}
+
 struct MainThreadMailbox {
     sender: PriorityQueueSender<MainThreadItem>,
     receiver: std::sync::Mutex<PriorityQueueReceiver<MainThreadItem>>,
-    signal: AtomicI32,
+    waker: AtomicWaker,
     suspended: AtomicBool,
     waker_running: AtomicBool,
-    closed: AtomicBool,
 }
 
 impl MainThreadMailbox {
@@ -63,10 +73,9 @@ impl MainThreadMailbox {
         Self {
             sender,
             receiver: std::sync::Mutex::new(receiver),
-            signal: AtomicI32::new(0),
+            waker: AtomicWaker::new(),
             suspended: AtomicBool::new(false),
             waker_running: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
         }
     }
 
@@ -75,14 +84,7 @@ impl MainThreadMailbox {
             log::error!("MainThreadMailbox::send failed: receiver disconnected");
         }
 
-        self.wake();
-    }
-
-    fn wake(&self) {
-        // TODO-Wasm: Verify this lock-free protocol
-        let view = self.signal_view();
-        js_sys::Atomics::store(&view, 0, 1).ok();
-        js_sys::Atomics::notify(&view, 0).ok();
+        self.waker.wake();
     }
 
     fn drain(&self, window: &web_sys::Window) {
@@ -102,105 +104,65 @@ impl MainThreadMailbox {
         }
     }
 
-    fn signal_view(&self) -> js_sys::Int32Array {
-        let byte_offset = self.signal.as_ptr() as u32;
-        let memory = js_sys::WebAssembly::Memory::from(wasm_bindgen::memory());
-        js_sys::Int32Array::new_with_byte_offset_and_length(&memory.buffer(), byte_offset, 1)
-    }
-
-    fn run_waker_loop(self: &Arc<Self>, window: web_sys::Window) {
-        if !shared_memory_supported() {
-            log::warn!("SharedArrayBuffer not available; main thread mailbox waker loop disabled");
-            return;
-        }
-
-        // A native waitAsync waiter roots its promise and this loop's Window.
-        // Retire it even for cached pages; pageshow restarts wake delivery.
+    fn listen(self: &Arc<Self>, window: &web_sys::Window) {
         let mailbox = Arc::downgrade(self);
-        let on_hide = Closure::<dyn FnMut()>::new(move || {
+        let on_hide = EventListenerHandle::add(window, "pagehide", move |_| {
             if let Some(mailbox) = mailbox.upgrade() {
                 mailbox.suspended.store(true, Ordering::Relaxed);
-                mailbox.wake();
+                mailbox.waker.wake();
             }
-        })
-        .into_js_value();
-        window
-            .add_event_listener_with_callback("pagehide", on_hide.unchecked_ref())
-            .expect("register main-thread mailbox pagehide handler");
+        });
 
         let mailbox = Arc::downgrade(self);
-        let on_show = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+        let target = window.clone();
+        let on_show = EventListenerHandle::add(window, "pageshow", move |_| {
             let Some(mailbox) = mailbox.upgrade() else {
+                // A worker dropped the last dispatcher while the page was suspended.
+                Self::remove_listeners(mailbox.as_ptr());
                 return;
             };
-            let window = event
-                .current_target()
-                .expect("pageshow has a target")
-                .unchecked_into::<web_sys::Window>();
             mailbox.suspended.store(false, Ordering::Relaxed);
-            mailbox.start_waker_loop(window);
-        })
-        .into_js_value();
-        window
-            .add_event_listener_with_callback("pageshow", on_show.unchecked_ref())
-            .expect("register main-thread mailbox pageshow handler");
+            mailbox.start_waker_loop(target.clone());
+        });
+        LIFECYCLE_LISTENERS.with_borrow_mut(|listeners| {
+            listeners.insert(Arc::as_ptr(self), [on_hide, on_show]);
+        });
 
-        self.start_waker_loop(window);
+        self.start_waker_loop(window.clone());
     }
 
-    fn is_active(&self) -> bool {
-        !self.closed.load(Ordering::Relaxed) && !self.suspended.load(Ordering::Relaxed)
+    fn remove_listeners(mailbox: *const Self) {
+        LIFECYCLE_LISTENERS.with_borrow_mut(|listeners| listeners.remove(&mailbox));
     }
 
     fn start_waker_loop(self: &Arc<Self>, window: web_sys::Window) {
-        if !self.is_active() || self.waker_running.swap(true, Ordering::Relaxed) {
+        if self.waker_running.swap(true, Ordering::Relaxed) {
             return;
         }
-        let mailbox = Arc::clone(self);
-        wasm_bindgen_futures::spawn_local(async move {
-            let view = mailbox.signal_view();
-            while mailbox.is_active() {
-                js_sys::Atomics::store(&view, 0, 0).expect("Atomics.store failed");
-
-                // Items posted between the previous drain and the store above
-                // set the signal we just cleared, so their notify is lost.
-                // Drain again after re-arming to avoid missing them.
-                mailbox.drain(&window);
-                if !mailbox.is_active() {
-                    break;
-                }
-
-                let result = match js_sys::Atomics::wait_async(&view, 0, 0) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        log::error!("Atomics.waitAsync failed: {error:?}");
-                        break;
-                    }
-                };
-
-                let is_async = js_sys::Reflect::get(&result, &JsValue::from_str("async"))
-                    .ok()
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-
-                // `async: false` means the signal changed between the store and
-                // the wait ("not-equal"): work has already arrived, so skip
-                // waiting and drain immediately.
-                if is_async {
-                    let promise: js_sys::Promise =
-                        js_sys::Reflect::get(&result, &JsValue::from_str("value"))
-                            .expect("waitAsync result missing 'value'")
-                            .unchecked_into();
-
-                    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
-                }
-
-                if mailbox.is_active() {
-                    mailbox.drain(&window);
-                }
+        let mailbox = Arc::downgrade(self);
+        // The threaded executor parks on waitAsync. Wake that wait directly:
+        // navigation can discard the document before a second promise resolves.
+        wasm_bindgen_futures::spawn_local(poll_fn(move |cx| {
+            let Some(mailbox) = mailbox.upgrade() else {
+                Self::remove_listeners(mailbox.as_ptr());
+                return Poll::Ready(());
+            };
+            if mailbox.suspended.load(Ordering::Relaxed) {
+                mailbox.waker_running.store(false, Ordering::Relaxed);
+                return Poll::Ready(());
             }
-            mailbox.waker_running.store(false, Ordering::Relaxed);
-        });
+            // A post before registration is picked up by the drain; a later post wakes us.
+            mailbox.waker.register(cx.waker());
+            mailbox.drain(&window);
+            Poll::Pending
+        }));
+    }
+}
+
+impl Drop for MainThreadMailbox {
+    fn drop(&mut self) {
+        self.waker.wake();
+        Self::remove_listeners(self);
     }
 }
 
@@ -228,7 +190,7 @@ impl WebDispatcher {
             && wait_async_supported();
 
         if supports_threads {
-            main_thread_mailbox.run_waker_loop(browser_window.clone());
+            main_thread_mailbox.listen(&browser_window);
         } else if cfg!(feature = "multithreaded") && allow_threads {
             log::warn!(
                 "Required WebAssembly threading APIs are unavailable; falling back to single-threaded dispatcher"
@@ -282,19 +244,6 @@ impl WebDispatcher {
 
     fn on_main_thread(&self) -> bool {
         std::thread::current().id() == self.main_thread_id
-    }
-}
-
-impl Drop for WebDispatcher {
-    fn drop(&mut self) {
-        // Closing is permanent: pageshow must not revive a disposed dispatcher,
-        // even before the notified future has released its mailbox.
-        self.main_thread_mailbox
-            .closed
-            .store(true, Ordering::Relaxed);
-        if self.supports_threads {
-            self.main_thread_mailbox.wake();
-        }
     }
 }
 

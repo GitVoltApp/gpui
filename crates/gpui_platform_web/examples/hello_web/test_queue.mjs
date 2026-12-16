@@ -115,12 +115,19 @@ try {
     console.log("PASS: main-thread/worker queue contention", result.result.value);
 
     const lifecycle = await call("Runtime.evaluate", {
-        awaitPromise: true, returnByValue: true,
+        awaitPromise: true, returnByValue: true, includeCommandLineAPI: true,
         expression: `(async () => {
+            const listeners = getEventListeners;
+            const count = () => {
+                const { pagehide = [], pageshow = [] } = listeners(window);
+                return pagehide.length + pageshow.length;
+            };
+            const before = count();
             await import("/test_waker_lifecycle.js");
             const state = window.wakerLifecycleTest;
             if (state?.error) throw new Error(state.error);
             if (!state?.result) throw new Error("Lifecycle test did not complete");
+            if (count() !== before) throw new Error("Disposed dispatcher retained lifecycle listeners");
             return { ...state.result, maximumPending: state.maximumPending };
         })()`,
     });
