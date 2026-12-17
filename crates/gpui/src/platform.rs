@@ -449,6 +449,15 @@ pub trait Platform: 'static {
     fn reveal_path(&self, path: &Path);
     fn open_with_system(&self, path: &Path);
 
+    /// Asks the display server for a token that lets a program this app starts come to the
+    /// front, for that program's `XDG_ACTIVATION_TOKEN` (Wayland's xdg-activation). Resolves to
+    /// `None` where there's no such token or the display server gave none.
+    fn request_activation_token(&self) -> oneshot::Receiver<Option<ActivationToken>> {
+        let (tx, rx) = oneshot::channel();
+        tx.send(None).ok();
+        rx
+    }
+
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>);
     fn on_reopen(&self, callback: Box<dyn FnMut()>);
     /// Registers the callback invoked when the system is about to sleep.
@@ -730,6 +739,23 @@ pub struct SystemNotificationResponse {
     /// The pressed action button's [`SystemNotificationAction::id`], or
     /// `None` when the user activated the notification body itself.
     pub action_id: Option<SharedString>,
+}
+
+/// A token from the display server that lets a program the application starts come to the
+/// front. Pass it to that program as `XDG_ACTIVATION_TOKEN` (Wayland's xdg-activation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivationToken(String);
+
+impl ActivationToken {
+    /// Wraps a token the display server issued.
+    pub fn new(token: String) -> Self {
+        Self(token)
+    }
+
+    /// The token, as the started program reads it from `XDG_ACTIVATION_TOKEN`.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// The operating system's preference for energy use versus performance.
