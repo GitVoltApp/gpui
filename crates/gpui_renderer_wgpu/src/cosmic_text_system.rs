@@ -366,10 +366,16 @@ impl PlatformTextSystem for CosmicTextSystem {
             state.font_ids_by_family_cache[&key].as_ref()
         };
 
+        // A face without Latin letters, such as an emoji font, can lead only when fallbacks
+        // follow it to draw the letters, as in a CSS font list.
+        let has_fallbacks = font
+            .fallbacks
+            .as_ref()
+            .is_some_and(|fallbacks| !fallbacks.fallback_list().is_empty());
         let candidates: SmallVec<[FontId; 4]> = candidates
             .iter()
             .copied()
-            .filter(|&font_id| state.can_be_primary(font_id))
+            .filter(|&font_id| has_fallbacks || state.can_be_primary(font_id))
             .collect();
         let ix = find_best_match(font, &candidates, &state)?;
         let font_id = candidates[ix];
@@ -478,9 +484,10 @@ impl PlatformTextSystem for CosmicTextSystem {
 }
 
 impl CosmicTextSystemState {
-    /// Whether a face can be a primary font. The editor measures layout with the width of 'm'
-    /// and would panic without it. Faces without one, such as Arabic, Devanagari and emoji
-    /// fonts, still serve as fallback fonts.
+    /// Whether a face can be a primary font without fallbacks. The editor measures layout with
+    /// the width of 'm' and would panic without it. Faces without one, such as Arabic,
+    /// Devanagari and emoji fonts, still serve as fallback fonts, and lead a font that has
+    /// fallbacks.
     fn can_be_primary(&self, font_id: FontId) -> bool {
         // HACK: To let the storybook run and render Windows caption icons. We should actually do better font fallback.
         let allowed_bad_font_names = [
