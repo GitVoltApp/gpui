@@ -3,7 +3,7 @@ use crate::{
     Style, Window,
     element::PathHash,
     size,
-    util::{round_half_toward_zero, round_stroke_to_device_pixel, round_to_device_pixel},
+    util::{round_half_toward_zero, round_stroke_to_device_pixel},
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
@@ -405,11 +405,11 @@ impl TaffyLayoutEngine {
         let mut style = style.clone();
         if stretch_width {
             style.size.width =
-                taffy::style::Dimension::length(round_to_device_pixel(size.width.0, scale_factor));
+                taffy::style::Dimension::length(to_layout_unit(size.width.0, scale_factor));
         }
         if stretch_height {
             style.size.height =
-                taffy::style::Dimension::length(round_to_device_pixel(size.height.0, scale_factor));
+                taffy::style::Dimension::length(to_layout_unit(size.height.0, scale_factor));
         }
         self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
     }
@@ -570,7 +570,7 @@ impl TaffyLayoutEngine {
                                 cx,
                             );
                             first_baseline = measured_baseline
-                                .map(|baseline| round_to_device_pixel(baseline.0, scale_factor));
+                                .map(|baseline| to_layout_unit(baseline.0, scale_factor));
                             snap_measured_size_to_device_pixels(size, scale_factor).into()
                         },
                     );
@@ -610,10 +610,11 @@ impl TaffyLayoutEngine {
     // Pixel snapping is done in two phases:
     //
     //  1. Pre-layout metric snapping. Before Taffy computes layout, all
-    //     authored absolute lengths are rounded in `to_taffy`. This
-    //     includes borders, padding, gaps, and explicit sizes.
-    //     Custom-measured leaf nodes have their measured sizes rounded up
-    //     to integer device-pixel lengths.
+    //     authored absolute lengths are rounded in `to_taffy`. Padding,
+    //     gaps, and explicit sizes are rounded to the layout unit (1/64
+    //     of a device pixel), as a browser lays out; borders are rounded
+    //     to integer device-pixel widths. Custom-measured leaf nodes have
+    //     their measured sizes rounded up to the layout unit.
     //
     //  2. Post-layout edge snapping. After Taffy resolves the tree, layout
     //     relationships such as flex shares, grid tracks, percentages, and
@@ -654,9 +655,11 @@ impl TaffyLayoutEngine {
     // rounded value so that they remain stable under translation.
     //
     // This gives both closure and translation stability in the case that
-    // all local metrics are integer device-pixel lengths. Pre-layout
-    // rounding covers that in most cases. The exception is metrics
-    // resolved by layout relationships, such as percentages. Outer box
+    // all local metrics are integer device-pixel lengths. Fractional
+    // metrics (a length at a fractional scale factor, or one resolved by
+    // a layout relationship such as a percentage) keep their sub-pixel
+    // part through layout, so a run of them adds up as it would in a
+    // browser instead of accumulating a rounding error per box. Outer box
     // edges will still close globally, and painted border widths are still
     // snapped independently, but the raw content-box origin can carry a
     // 1dp residual into descendants.
@@ -693,6 +696,18 @@ impl TaffyLayoutEngine {
         };
         self.absolute_layouts.insert(id, layout);
         layout
+    }
+
+    /// Returns the size computed for the node, before its edges are snapped to device pixels.
+    ///
+    /// Use this instead of `layout_bounds(id).size` when stacking copies of an element at a fixed
+    /// pitch, so that they don't drift by a rounding error on every item.
+    pub(crate) fn layout_size(&mut self, id: LayoutId, scale_factor: f32) -> Size<Pixels> {
+        let size = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).size;
+        Size {
+            width: Pixels(size.width / scale_factor),
+            height: Pixels(size.height / scale_factor),
+        }
     }
 }
 
@@ -760,8 +775,8 @@ impl From<LayoutId> for NodeId {
     }
 }
 
-// A leaf given the device pixels it requested must still fit. Division can
-// round down (36 / 1.2 = 29.999998), even though 30 * 1.2 rounds to 36.
+// A leaf given the space it requested must still fit. Division can round
+// down (36 / 1.2 = 29.999998), even though 30 * 1.2 rounds to 36.
 fn logical_measurement_limit(device: f32, scale_factor: f32) -> Pixels {
     let logical = device / scale_factor;
     let next = logical.next_up();
@@ -772,19 +787,32 @@ fn logical_measurement_limit(device: f32, scale_factor: f32) -> Pixels {
     })
 }
 
+// Rounding up keeps re-measured text fitting its box. Rounding to the layout
+// unit rather than a whole device pixel keeps a column of text lines the same
+// height a browser gives it.
 fn snap_measured_size_to_device_pixels(size: Size<Pixels>, scale_factor: f32) -> Size<f32> {
     size.map(|d| {
         let logical = d.0.max(0.);
-        let device = logical * scale_factor;
+        let units = logical * scale_factor * LAYOUT_UNITS;
         // Conversely, returning the given limit must not request another
-        // pixel when multiplication rounds up (27 / 1.2 * 1.2 = 27.000002).
-        let floor = device.floor();
-        if floor / scale_factor == logical {
-            floor
+        // unit when multiplication rounds up (27 / 1.2 * 1.2 = 27.000002).
+        let floor = units.floor();
+        if floor / LAYOUT_UNITS / scale_factor == logical {
+            floor / LAYOUT_UNITS
         } else {
-            device.ceil()
+            units.ceil() / LAYOUT_UNITS
         }
     })
+}
+
+/// Layout precision in fractions of a device pixel, matching Chromium's `LayoutUnit`.
+const LAYOUT_UNITS: f32 = 64.;
+
+/// Rounding authored lengths to whole device pixels here made rows at a fractional scale factor
+/// drift by up to half a device pixel each (a 28px row is 33.6 device pixels at 1.2). Box edges
+/// are still snapped to device pixels after layout.
+fn to_layout_unit(logical: f32, scale_factor: f32) -> f32 {
+    (logical * scale_factor * LAYOUT_UNITS).round() / LAYOUT_UNITS
 }
 
 fn border_widths_to_taffy(
@@ -958,7 +986,7 @@ impl LayoutStyle {
 
 impl ToTaffy<f32> for AbsoluteLength {
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> f32 {
-        round_to_device_pixel(self.to_pixels(rem_size).0, scale_factor)
+        to_layout_unit(self.to_pixels(rem_size).0, scale_factor)
     }
 }
 
@@ -1743,7 +1771,14 @@ mod tests {
                 let measured = size(limit, px(limit.0.next_up()));
                 let snapped = snap_measured_size_to_device_pixels(measured, scale);
                 assert_eq!(snapped.width, device, "scale {scale}");
-                assert_eq!(snapped.height, device + 1., "scale {scale}");
+                assert_eq!(snapped.height, device + 1. / LAYOUT_UNITS, "scale {scale}");
+            }
+            // Taffy lays out in layout units, so a limit can be a fraction of a device pixel.
+            for units in 1..=64 * 64 {
+                let device = units as f32 / LAYOUT_UNITS;
+                let limit = logical_measurement_limit(device, scale);
+                let snapped = snap_measured_size_to_device_pixels(size(limit, limit), scale);
+                assert_eq!(snapped.width, device, "scale {scale}, {units} units");
             }
         }
     }
@@ -1917,6 +1952,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn draw_at_1_2(
+        cx: &mut TestAppContext,
+        render: impl Fn() -> AnyElement + 'static,
+    ) -> FxHashMap<String, Bounds<Pixels>> {
+        let frames: Rc<Vec<Frame>> = Rc::new(vec![frame(move |window| {
+            window.set_scale_factor(1.2);
+            render()
+        })]);
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| FrameView {
+            frame: Rc::new(Cell::new(0)),
+            frames,
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            window.rendered_frame.debug_bounds.clone()
+        })
+        .expect("window should remain open")
+    }
+
+    #[crate::test]
+    fn a_run_of_fractional_lengths_does_not_accumulate_rounding(cx: &mut TestAppContext) {
+        // At a scale factor of 1.2, a 28px row is 33.6 device pixels. Rounding each row to 34
+        // before layout put the bottom of the tenth row 4 device pixels too low.
+        let bounds = draw_at_1_2(cx, || {
+            div()
+                .flex()
+                .flex_col()
+                .children((0..10).map(|row| {
+                    div()
+                        .h(px(28.))
+                        .debug_selector(move || format!("row {row}"))
+                }))
+                .into_any_element()
+        });
+        let bottom = bounds["row 9"].bottom().as_f32() * 1.2;
+        assert!((bottom - 336.).abs() < 0.01, "bottom at {bottom} device px");
+        // Edges are still snapped to device pixels: 9 × 33.6 = 302.4 snaps to 302.
+        let top = bounds["row 9"].top().as_f32() * 1.2;
+        assert!((top - 302.).abs() < 0.01, "top at {top} device px");
+    }
+
+    #[crate::test]
+    fn measured_leaves_keep_their_fraction_of_a_device_pixel(cx: &mut TestAppContext) {
+        // 15.1px of text is 18.12 device pixels at 1.2. It should round up to the layout unit
+        // (18.125), not to 19.
+        let bounds = draw_at_1_2(cx, || {
+            div()
+                .flex()
+                .flex_col()
+                .child(MeasuredLeaf::new(size(px(100.), px(15.1))))
+                .child(div().h(px(10.)).debug_selector(|| "after".into()))
+                .into_any_element()
+        });
+        let top = bounds["after"].top().as_f32() * 1.2;
+        assert!((top - 18.).abs() < 0.01, "top at {top} device px");
+    }
+
+    #[crate::test]
+    fn layout_as_root_returns_the_unsnapped_size(cx: &mut TestAppContext) {
+        // Uniform lists measure their first item with `layout_as_root` and stack the rest at that
+        // size, so it should be 33.6 device pixels, not the snapped 34.
+        let measured = Rc::new(Cell::new(Size::default()));
+        draw_at_1_2(cx, {
+            let measured = measured.clone();
+            move || {
+                let measured = measured.clone();
+                div()
+                    .size_full()
+                    .debug_selector(|| "root".into())
+                    .child(
+                        crate::canvas(
+                            move |_, window, cx| {
+                                let mut item = div().w(px(10.)).h(px(28.)).into_any_element();
+                                measured.set(item.layout_as_root(
+                                    AvailableSpace::min_size(),
+                                    window,
+                                    cx,
+                                ));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .size_full(),
+                    )
+                    .into_any_element()
+            }
+        });
+        let height = measured.get().height.as_f32() * 1.2;
+        assert!((height - 33.6).abs() < 0.01, "measured {height} device px");
     }
 
     #[test]
