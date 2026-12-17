@@ -21,6 +21,7 @@ use calloop::{
 };
 use calloop_wayland_source::WaylandSource;
 use filedescriptor::Pipe;
+use futures::channel::oneshot;
 use gpui_util::{ResultExt as _, collections::FxHashMap};
 use http_client::Url;
 use smallvec::SmallVec;
@@ -559,6 +560,8 @@ pub(crate) enum PendingActivation {
     Path(PathBuf),
     /// A window from ourselves to raise.
     Window(ObjectId),
+    /// A token for the application to pass to a program it starts.
+    Token(parking_lot::Mutex<Option<oneshot::Sender<Option<String>>>>),
 }
 
 impl WaylandClientState {
@@ -1436,6 +1439,28 @@ impl WaylandConnection {
         }
     }
 
+    /// Asks for a token made for the latest press and the surface it went to, so the
+    /// compositor lets a program the application starts come to the front.
+    pub(crate) fn request_activation_token(&self) -> oneshot::Receiver<Option<String>> {
+        let (tx, rx) = oneshot::channel();
+        let state = self.0.borrow();
+        let (Some(activation), Some(context)) = (
+            state.globals.activation.as_ref(),
+            state.serial_tracker.activation_context(),
+        ) else {
+            tx.send(None).ok();
+            return rx;
+        };
+        let token = activation.get_activation_token(
+            &state.globals.qh,
+            PendingActivation::Token(parking_lot::Mutex::new(Some(tx))),
+        );
+        token.set_serial(context.serial.as_raw(), &state.wl_seat);
+        token.set_surface(&context.requesting_surface);
+        token.commit();
+        rx
+    }
+
     pub(crate) fn reveal_path(&self, path: PathBuf) {
         let state = self.0.borrow();
         if let (Some(activation), Some(context)) = (
@@ -1974,6 +1999,11 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
                         (get_window(&mut state, window), activation)
                     {
                         activation.activate(token, &window.surface());
+                    }
+                }
+                PendingActivation::Token(reply) => {
+                    if let Some(reply) = reply.lock().take() {
+                        reply.send(Some(token)).ok();
                     }
                 }
             }
