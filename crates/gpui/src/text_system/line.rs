@@ -545,7 +545,7 @@ fn paint_line(
     window.paint_layer(|window| {
         let layout = line.layout;
         let line_height = line.line_height;
-        let baseline_offset = layout.baseline_offset(line_height);
+        let baseline_offset = layout.baseline_offset(line_height, window.scale_factor());
         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
         let mut decorations = DecorationCursor::default();
         let mut glyph_state = window.glyph_paint_state();
@@ -1191,7 +1191,7 @@ mod tests {
                     window,
                 );
                 let underline_y = underline_y_offset(line_height, line.ascent, line.descent);
-                let baseline_y = (line_height - line.ascent - line.descent) / 2. + line.ascent;
+                let baseline_y = line.baseline_offset(line_height, window.scale_factor());
                 let strikethrough_y = (line.ascent * 0.5 + baseline_y) * 0.5;
                 let wrapped = WrappedLine {
                     layout: Arc::new(WrappedLineLayout {
@@ -1923,7 +1923,7 @@ mod tests {
                         .map(|glyph| (glyph.bounds, glyph.tile, glyph.color, glyph.content_mask))
                         .collect::<Vec<_>>()
                 };
-                let baseline = layout.baseline_offset(height);
+                let baseline = layout.baseline_offset(height, window.scale_factor());
                 let edges = [
                     mask.top() - last - baseline - offset - px(10.),
                     mask.top() - last - baseline - offset,

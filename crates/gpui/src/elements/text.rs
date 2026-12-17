@@ -727,7 +727,11 @@ impl TextMeasure {
         {
             return LeafMeasurement {
                 size,
-                first_baseline: first_baseline(&text_layout.lines, line_height),
+                first_baseline: first_baseline(
+                    &text_layout.lines,
+                    line_height,
+                    window.scale_factor(),
+                ),
             };
         }
 
@@ -806,7 +810,7 @@ impl TextMeasure {
             size.height += line_size.height;
             size.width = size.width.max(line_size.width);
         }
-        let first_baseline = first_baseline(&lines, line_height);
+        let first_baseline = first_baseline(&lines, line_height, window.scale_factor());
         if final_layout || element_state.0.borrow().is_none() {
             element_state.0.borrow_mut().replace(TextLayoutInner {
                 lines,
@@ -826,9 +830,12 @@ impl TextMeasure {
 }
 
 /// The baseline the first of `lines` is painted on, measured from the top of the text.
-fn first_baseline(lines: &[WrappedLine], line_height: Pixels) -> Option<Pixels> {
+fn first_baseline(lines: &[WrappedLine], line_height: Pixels, scale_factor: f32) -> Option<Pixels> {
     let line = lines.first()?;
-    Some(line.unwrapped_layout.baseline_offset(line_height))
+    Some(
+        line.unwrapped_layout
+            .baseline_offset(line_height, scale_factor),
+    )
 }
 
 impl TextLayoutInner {
