@@ -315,10 +315,15 @@ impl LineLayout {
     }
 
     /// The distance from the top of a line of the given height to the baseline its glyphs
-    /// are painted on.
-    pub(crate) fn baseline_offset(&self, line_height: Pixels) -> Pixels {
-        let padding_top = (line_height - self.ascent - self.descent) / 2.;
-        padding_top + self.ascent
+    /// are painted on, at the given scale factor.
+    ///
+    /// The ascent and the descent are each rounded to whole device pixels and the half-leading
+    /// is floored, as the CSS line box does, so the baseline falls on a device pixel and any odd
+    /// pixel of leading goes below the text. Centering the unrounded metrics left the baseline at
+    /// a fractional device pixel that glyph rasterization then rounded, so whether text sat on
+    /// the upper or the lower row depended on the scale factor and the font's metrics.
+    pub(crate) fn baseline_offset(&self, line_height: Pixels, scale_factor: f32) -> Pixels {
+        baseline_offset(line_height, self.ascent, self.descent, scale_factor)
     }
 
     /// The index for the character at the given x coordinate
@@ -1483,6 +1488,23 @@ impl AsCacheKeyRef for CacheKeyRef<'_> {
     }
 }
 
+/// See [`LineLayout::baseline_offset`]. Without a scale factor to round to, the baseline is
+/// centered.
+pub(crate) fn baseline_offset(
+    line_height: Pixels,
+    ascent: Pixels,
+    descent: Pixels,
+    scale_factor: f32,
+) -> Pixels {
+    if scale_factor.is_nan() || scale_factor <= 0. {
+        return (line_height - ascent - descent) / 2. + ascent;
+    }
+    let ascent = (ascent.as_f32() * scale_factor).round();
+    let descent = (descent.as_f32() * scale_factor).round();
+    let half_leading = ((line_height.as_f32() * scale_factor - ascent - descent) / 2.).floor();
+    px((half_leading + ascent) / scale_factor)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2450,5 +2472,27 @@ mod tests {
 
         let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
         assert!(clamped.wrap_boundaries.is_empty());
+    }
+
+    #[test]
+    fn the_baseline_falls_on_the_device_pixel_a_browser_puts_it_on() {
+        // Ubuntu's metrics (ascent 0.932em, descent 0.189em) at 13px in an 18.2px line. The
+        // expected baselines, in device pixels from the line's top, are where Chromium draws it.
+        let (line_height, ascent, descent) = (px(18.2), px(0.932 * 13.), px(0.189 * 13.));
+        let centered = (line_height - ascent - descent) / 2. + ascent;
+        for (scale, browser) in [(1., 14.), (1.2, 16.), (1.25, 17.), (1.5, 20.), (2., 27.)] {
+            let ours = super::baseline_offset(line_height, ascent, descent, scale).as_f32() * scale;
+            assert!(
+                (ours - browser).abs() < 1e-3,
+                "at {scale}: {ours}, expected {browser}"
+            );
+        }
+        // Centering the unrounded metrics put it at 16.7 device pixels at 1.2, drawn on row 17.
+        assert!(centered.as_f32() * 1.2 - 16. > 0.7);
+        // With no scale factor to round to, the baseline stays centered.
+        assert_eq!(
+            super::baseline_offset(line_height, ascent, descent, 0.),
+            centered
+        );
     }
 }
