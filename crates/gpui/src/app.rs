@@ -53,16 +53,16 @@ use crate::asset_cache::CachedLoad;
 use crate::inspector::InspectorElementRegistry;
 use crate::subscription::{SingleSubscriberSet, SubscriberSet};
 use crate::{
-    Action, ActionBuildError, ActivationPolicy, ActivityGuard, AnyView, AnyWindowHandle,
-    AppContext, AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
-    ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId, EventEmitter,
-    FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap, Keystroke,
-    LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptButton,
-    PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle, Reservation,
-    SharedString, Subscription, SvgRenderer, SystemNotification, SystemNotificationResponse, Task,
-    TextRenderingMode, TextSystem, ThermalState, WeakFocusHandle, Window, WindowAppearance,
-    WindowButtonLayout, WindowHandle, WindowId, WindowingRequest,
+    Action, ActionBuildError, ActivationPolicy, ActivationToken, ActivityGuard, AnyView,
+    AnyWindowHandle, AppContext, AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds,
+    ClipboardItem, ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId,
+    EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap,
+    Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
+    PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
+    Reservation, SharedString, Subscription, SvgRenderer, SystemNotification,
+    SystemNotificationResponse, Task, TextRenderingMode, TextSystem, ThermalState, WeakFocusHandle,
+    Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId, WindowingRequest,
     action::ActionRegistry,
     arena::{Arena, ArenaBox},
     colors::{Colors, GlobalColors},
@@ -2334,6 +2334,13 @@ impl App {
     /// Opens the specified path with the system's default application.
     pub fn open_with_system(&self, path: &Path) {
         self.platform.open_with_system(path)
+    }
+
+    /// Asks the display server for a token that lets a program the app starts itself come to
+    /// the front: pass it to that program as `XDG_ACTIVATION_TOKEN`. Ask while handling the
+    /// input that starts it; the token is for that input. `None` where there's no such token.
+    pub fn request_activation_token(&self) -> oneshot::Receiver<Option<ActivationToken>> {
+        self.platform.request_activation_token()
     }
 
     /// Returns whether the user has configured scrollbars to auto-hide at the platform level.

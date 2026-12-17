@@ -931,6 +931,10 @@ impl Platform for LinuxPlatform {
             .detach();
     }
 
+    fn request_activation_token(&self) -> oneshot::Receiver<Option<gpui::ActivationToken>> {
+        self.connection.borrow().request_activation_token()
+    }
+
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
         self.with_common(|common| {
             common.callbacks.quit = Some(callback);
