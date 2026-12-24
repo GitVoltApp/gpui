@@ -1972,6 +1972,9 @@ impl PlatformWindow for X11Window {
             }
 
             inner.redraw_requested = true;
+            // Keep the refresh loop running for the redraw. `schedule` doesn't touch `state`,
+            // which is borrowed here.
+            self.0.frame_demand.schedule();
             return gpui::DrawOutcome::Presented;
         }
 
@@ -1979,6 +1982,7 @@ impl PlatformWindow for X11Window {
 
         if renderer.needs_redraw() {
             inner.redraw_requested = true;
+            self.0.frame_demand.schedule();
         }
         gpui::DrawOutcome::Presented
     }
