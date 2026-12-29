@@ -1989,10 +1989,13 @@ mod tests {
             )),
             Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf")),
         ])?;
-        let mut cx = gpui::HeadlessAppContext::new(Arc::new(system));
-        let window = cx.open_window(size(px(200.), px(320.)), |_, cx| cx.new(|_| Sample))?;
+        let mut cx = gpui::TestAppContext::builder()
+            .with_text_system(Arc::new(system))
+            .build();
+        let window =
+            cx.open_headless_window(size(px(200.), px(320.)), |_, cx| cx.new(|_| Sample))?;
         cx.update_window(window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             let mut sprites = window.rendered_scene().monochrome_sprites.clone();
             assert_eq!(sprites.len(), 6);
             sprites.sort_by_key(|sprite| sprite.content_mask.bounds.top());

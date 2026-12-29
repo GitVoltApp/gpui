@@ -11,7 +11,7 @@ set -euo pipefail
 native_linux=false     # tests, Clippy, doctests and API docs on Linux
 native_macos=false     # tests and Clippy on macOS
 native_windows=false   # tests and Clippy on Windows
-miri=false      # Miri on the scheduler
+miri=false      # Miri on gpui_scheduler and gpui
 deps=false      # cargo-shear, license checks and dependency review
 scripts=false   # script and workflow linters (ShellCheck, actionlint, zizmor)
 linux=false     # window tests and isolated backend checks
@@ -59,7 +59,7 @@ classify() {
         docs/* | website/*) ;;
         .github/workflows/check_docs.yml | .github/workflows/deploy_docs.yml) ;;
 
-        crates/gpui_scheduler/*) miri=true; natives; platforms ;;
+        crates/gpui/src/* | crates/gpui/Cargo.toml | crates/gpui/build.rs | crates/gpui_scheduler/*) miri=true; natives; platforms ;;
 
         # Manifests and build scripts are resolved and compiled on every
         # host, even for a crate whose source is gated to one platform.
@@ -89,7 +89,13 @@ classify() {
         crates/gpui_platform/tests/native/runner.rs | crates/gpui_platform/tests/desktop/*)
             natives
             linux=true
-            test_crates+=(gpui_platform_macos)
+            test_crates+=(gpui_platform_macos gpui)
+            ;;
+        # gpui also runs these cases against its simulated windows.
+        crates/gpui_platform/tests/native/bounds.rs | crates/gpui_platform/tests/native/transition.rs | crates/gpui_platform/tests/native/window.rs)
+            natives
+            linux=true
+            test_crates+=(gpui)
             ;;
         crates/gpui_platform/tests/native/* | crates/gpui_platform/tests/lifecycle/*) natives; linux=true ;;
         crates/*/examples/* | crates/*/tests/* | crates/*/benches/*) natives ;;

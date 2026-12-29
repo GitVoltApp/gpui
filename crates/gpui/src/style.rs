@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     hash::{Hash, Hasher},
     iter, mem,
     ops::Range,
@@ -11,7 +12,7 @@ use crate::{
     PointRefinement, Rgba, SharedString, Size, SizeRefinement, StrikethroughStyle, TextAlign,
     TextRun, UnderlineStyle, black, phi, point, px, rems, size,
 };
-use gpui_util::{canonical_float_bits, collections::FxHashSet};
+use gpui_util::canonical_float_bits;
 use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -37,9 +38,25 @@ impl ObjectFit {
         bounds: Bounds<Pixels>,
         image_size: Size<DevicePixels>,
     ) -> Bounds<Pixels> {
-        let image_size = image_size.map(|dimension| Pixels::from(u32::from(dimension)));
+        self.fit(
+            bounds,
+            image_size.map(|dimension| Pixels::from(dimension.0.max(0) as f32)),
+        )
+    }
+
+    /// Like [`Self::get_bounds`], with the size the image is displayed at.
+    pub(crate) fn fit(&self, bounds: Bounds<Pixels>, image_size: Size<Pixels>) -> Bounds<Pixels> {
         let image_ratio = image_size.width / image_size.height;
         let bounds_ratio = bounds.size.width / bounds.size.height;
+
+        // Zero, negative, or non-finite dimensions make a ratio non-positive or non-finite.
+        let is_degenerate = |ratio: f32| !ratio.is_finite() || ratio <= 0.0;
+        if is_degenerate(image_ratio) || is_degenerate(bounds_ratio) {
+            return Bounds {
+                origin: bounds.origin,
+                size: size(px(0.), px(0.)),
+            };
+        }
 
         match self {
             ObjectFit::Fill => bounds,
@@ -869,6 +886,9 @@ impl From<Rgba> for HighlightStyle {
 }
 
 /// Combine and merge the highlights and ranges in the two iterators.
+///
+/// Where ranges overlap, later highlights are applied on top of earlier ones,
+/// and those in `b` on top of those in `a`.
 pub fn combine_highlights(
     a: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
     b: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
@@ -886,7 +906,8 @@ pub fn combine_highlights(
     endpoints.sort_unstable_by_key(|(position, _, _)| *position);
     let mut endpoints = endpoints.into_iter().peekable();
 
-    let mut active_styles = FxHashSet::default();
+    // Ordered by ID, so overlapping highlights apply in the order they were given.
+    let mut active_styles = BTreeSet::new();
     let mut ix = 0;
     iter::from_fn(move || {
         while let Some((endpoint_ix, highlight_id, is_start)) = endpoints.peek() {
@@ -1302,6 +1323,23 @@ mod tests {
     }
 
     #[test]
+    fn combine_highlights_applies_later_highlights_last() {
+        let colors = [red(), green(), blue(), yellow()];
+        for first in colors {
+            for second in colors {
+                for third in colors {
+                    let combined = combine_highlights(
+                        [(0..4, first.into()), (0..4, second.into())],
+                        [(0..4, third.into())],
+                    )
+                    .collect::<Vec<_>>();
+                    assert_eq!(combined, [(0..4, third.into())]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_combine_highlights() {
         assert_eq!(
             combine_highlights(
@@ -1405,5 +1443,228 @@ mod tests {
             Some(FontWeight::SEMIBOLD),
             style.text_style().unwrap().font_weight
         );
+    }
+
+    /// Degenerate dimensions (zero, negative, NaN, infinite) must yield an
+    /// empty rect at the bounds origin instead of NaN or infinite bounds.
+    fn assert_empty_at_origin(bounds: Bounds<Pixels>, origin: Point<Pixels>, context: &str) {
+        assert_eq!(
+            bounds.origin, origin,
+            "{context}: expected origin {origin:?}, got {:?}",
+            bounds.origin
+        );
+        assert_eq!(
+            bounds.size,
+            size(px(0.), px(0.)),
+            "{context}: expected zero size, got {:?}",
+            bounds.size
+        );
+    }
+
+    #[test]
+    fn object_fit_zero_image_dimensions_yield_empty_bounds() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(100.)));
+        let fits = [
+            ("Fill", ObjectFit::Fill),
+            ("Contain", ObjectFit::Contain),
+            ("Cover", ObjectFit::Cover),
+            ("ScaleDown", ObjectFit::ScaleDown),
+            ("None", ObjectFit::None),
+        ];
+
+        for (name, fit) in fits {
+            let result = fit.get_bounds(bounds, size(DevicePixels(0), DevicePixels(0)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image=(0,0)"));
+
+            let result = fit.get_bounds(bounds, size(DevicePixels(0), DevicePixels(100)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image=(0,100)"));
+
+            let result = fit.get_bounds(bounds, size(DevicePixels(100), DevicePixels(0)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image=(100,0)"));
+        }
+    }
+
+    #[test]
+    fn object_fit_zero_bounds_dimensions_yield_empty_bounds() {
+        let fits = [
+            ("Fill", ObjectFit::Fill),
+            ("Contain", ObjectFit::Contain),
+            ("Cover", ObjectFit::Cover),
+            ("ScaleDown", ObjectFit::ScaleDown),
+            ("None", ObjectFit::None),
+        ];
+        let image_size = size(DevicePixels(100), DevicePixels(100));
+
+        for (name, fit) in fits {
+            let bounds = Bounds::new(point(px(10.), px(20.)), size(px(0.), px(0.)));
+            let result = fit.get_bounds(bounds, image_size);
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} bounds=(0,0)"));
+
+            let bounds = Bounds::new(point(px(10.), px(20.)), size(px(0.), px(100.)));
+            let result = fit.get_bounds(bounds, image_size);
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} bounds=(0,100)"));
+
+            let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(0.)));
+            let result = fit.get_bounds(bounds, image_size);
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} bounds=(100,0)"));
+        }
+    }
+
+    #[test]
+    fn object_fit_negative_device_pixels_are_clamped_to_zero() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(100.)));
+        let fits = [
+            ("Fill", ObjectFit::Fill),
+            ("Contain", ObjectFit::Contain),
+            ("Cover", ObjectFit::Cover),
+            ("ScaleDown", ObjectFit::ScaleDown),
+            ("None", ObjectFit::None),
+        ];
+
+        for (name, fit) in fits {
+            // Negative dimensions must behave identically to zero dimensions,
+            // not wrap around to huge positive values via u32 conversion.
+            let negative = fit.get_bounds(bounds, size(DevicePixels(-10), DevicePixels(100)));
+            let zero = fit.get_bounds(bounds, size(DevicePixels(0), DevicePixels(100)));
+            assert_eq!(
+                negative, zero,
+                "{name}: DevicePixels(-10) should clamp to 0, not wrap via u32"
+            );
+
+            let negative = fit.get_bounds(bounds, size(DevicePixels(100), DevicePixels(-10)));
+            let zero = fit.get_bounds(bounds, size(DevicePixels(100), DevicePixels(0)));
+            assert_eq!(
+                negative, zero,
+                "{name}: DevicePixels(-10) height should clamp to 0"
+            );
+
+            let negative = fit.get_bounds(bounds, size(DevicePixels(-10), DevicePixels(-10)));
+            let zero = fit.get_bounds(bounds, size(DevicePixels(0), DevicePixels(0)));
+            assert_eq!(
+                negative, zero,
+                "{name}: both negative should clamp to (0,0)"
+            );
+        }
+    }
+
+    #[test]
+    fn object_fit_non_finite_dimensions_yield_empty_bounds() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(100.)));
+        let fits = [
+            ("Fill", ObjectFit::Fill),
+            ("Contain", ObjectFit::Contain),
+            ("Cover", ObjectFit::Cover),
+            ("ScaleDown", ObjectFit::ScaleDown),
+            ("None", ObjectFit::None),
+        ];
+
+        for (name, fit) in fits {
+            let result = fit.fit(bounds, size(px(f32::NAN), px(100.)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image width NaN"));
+
+            let result = fit.fit(bounds, size(px(100.), px(f32::NAN)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image height NaN"));
+
+            let result = fit.fit(bounds, size(px(f32::INFINITY), px(100.)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image width inf"));
+
+            let result = fit.fit(bounds, size(px(100.), px(f32::INFINITY)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image height inf"));
+
+            let result = fit.fit(bounds, size(px(f32::NEG_INFINITY), px(100.)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image width -inf"));
+
+            let nan_bounds = Bounds::new(point(px(10.), px(20.)), size(px(f32::NAN), px(100.)));
+            let result = fit.fit(nan_bounds, size(px(100.), px(100.)));
+            assert_empty_at_origin(
+                result,
+                nan_bounds.origin,
+                &format!("{name} bounds width NaN"),
+            );
+
+            let inf_bounds =
+                Bounds::new(point(px(10.), px(20.)), size(px(100.), px(f32::INFINITY)));
+            let result = fit.fit(inf_bounds, size(px(100.), px(100.)));
+            assert_empty_at_origin(
+                result,
+                inf_bounds.origin,
+                &format!("{name} bounds height inf"),
+            );
+        }
+    }
+
+    #[test]
+    fn object_fit_negative_pixels_dimensions_yield_empty_bounds() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(100.)));
+        let fits = [
+            ("Fill", ObjectFit::Fill),
+            ("Contain", ObjectFit::Contain),
+            ("Cover", ObjectFit::Cover),
+            ("ScaleDown", ObjectFit::ScaleDown),
+            ("None", ObjectFit::None),
+        ];
+
+        for (name, fit) in fits {
+            let result = fit.fit(bounds, size(px(-10.), px(100.)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image width -10"));
+
+            let result = fit.fit(bounds, size(px(100.), px(-10.)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image height -10"));
+
+            let neg_bounds = Bounds::new(point(px(10.), px(20.)), size(px(-10.), px(100.)));
+            let result = fit.fit(neg_bounds, size(px(100.), px(100.)));
+            assert_empty_at_origin(
+                result,
+                neg_bounds.origin,
+                &format!("{name} bounds width -10"),
+            );
+
+            let neg_bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(-10.)));
+            let result = fit.fit(neg_bounds, size(px(100.), px(100.)));
+            assert_empty_at_origin(
+                result,
+                neg_bounds.origin,
+                &format!("{name} bounds height -10"),
+            );
+        }
+    }
+
+    #[test]
+    fn object_fit_valid_dimensions_unchanged() {
+        // Verify the fix doesn't change behavior for valid inputs.
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.)));
+
+        // Contain: 200x100 image in 100x100 bounds -> 100x50 centered vertically.
+        let result =
+            ObjectFit::Contain.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
+        assert_eq!(result.size, size(px(100.), px(50.)));
+        assert_eq!(result.origin, point(px(0.), px(25.)));
+
+        // Cover: 200x100 image in 100x100 bounds -> 200x100 centered horizontally.
+        let result =
+            ObjectFit::Cover.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
+        assert_eq!(result.size, size(px(200.), px(100.)));
+        assert_eq!(result.origin, point(px(-50.), px(0.)));
+
+        // Fill: always returns bounds.
+        let result = ObjectFit::Fill.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
+        assert_eq!(result, bounds);
+
+        // None: returns image size at bounds origin.
+        let result = ObjectFit::None.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
+        assert_eq!(result.size, size(px(200.), px(100.)));
+        assert_eq!(result.origin, point(px(0.), px(0.)));
+
+        // ScaleDown: image smaller than bounds -> original size centered.
+        let result =
+            ObjectFit::ScaleDown.get_bounds(bounds, size(DevicePixels(50), DevicePixels(50)));
+        assert_eq!(result.size, size(px(50.), px(50.)));
+        assert_eq!(result.origin, point(px(25.), px(25.)));
+
+        // ScaleDown: image larger than bounds -> scales down like Contain.
+        let result =
+            ObjectFit::ScaleDown.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
+        assert_eq!(result.size, size(px(100.), px(50.)));
+        assert_eq!(result.origin, point(px(0.), px(25.)));
     }
 }
